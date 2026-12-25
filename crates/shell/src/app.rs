@@ -261,6 +261,7 @@ impl App {
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
+        st.screen_override = run.screens != 0;
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         let to = Services {
@@ -339,7 +340,7 @@ impl App {
         }
         a.look();
         a.windows();
-        a.build()?;
+        a.build(util::monitors())?;
         // take_over reserves space after asking Explorer to hide its bar. Reserving it
         // in build would queue a strip helper per screen ahead of that request.
         a.take_over();
@@ -1221,19 +1222,34 @@ impl App {
         jobs::wallpaper(&self.link, main, v);
     }
 
-    fn monitors(&self) -> Vec<util::Monitor> {
-        let all = util::monitors();
-        match self.run.screens {
-            0 if self.st.cfg.bar.all_screens => all,
-            0 => all.into_iter().take(1).collect(),
-            bits => all.into_iter().enumerate().filter(|(n, _)| bits >> n & 1 == 1).map(|m| m.1).collect(),
-        }
+    fn selected_monitors(&self, all: &[util::Monitor]) -> Vec<util::Monitor> {
+        let infos: Vec<_> = all.iter().map(util::Monitor::info).collect();
+        smooth_core::screens::select_for_run(&self.st.cfg.bar, &infos, self.run.screens).into_iter().filter_map(|i| all.get(i).cloned()).collect()
     }
-    fn build(&mut self) -> Result<()> {
-        self.screens.clear();
-        for m in self.monitors() {
-            self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
+    fn clear_shown(&mut self) {
+        self.clear_tray_menu();
+        if matches!(self.panel(), Some(What::Quick(Quick::Sound))) {
+            let _ = self.to.audio.send(audio::Cmd::Watch(false));
         }
+        self.cancel(Tick::Rescan);
+        self.cancel(Tick::Unhover);
+        self.cancel(Tick::Tip);
+        (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
+        self.soft = false;
+        self.grab = crate::input::Grab::None;
+    }
+    fn build(&mut self, all: Vec<util::Monitor>) -> Result<()> {
+        let chosen = self.selected_monitors(&all);
+        if chosen.is_empty() {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
+        let mut next = Vec::with_capacity(chosen.len());
+        for m in &chosen {
+            next.push(Overlay::new(&self.gfx, &self.st, m)?);
+        }
+        self.clear_shown();
+        self.st.monitors = all;
+        self.screens = next;
         for s in &self.screens {
             crate::drop::accept(s.input);
         }
@@ -1251,11 +1267,22 @@ impl App {
     }
     /// Screens came, went or changed size.
     fn rebuild(&mut self) {
-        let same = {
-            let now = self.monitors();
-            now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
-        };
+        let all = util::monitors();
+        if all.is_empty() {
+            self.start_over_with(all);
+            return;
+        }
+        if all != self.st.monitors {
+            self.st.monitors = all.clone();
+            self.dirty |= topic::VIEW;
+        }
+        let now = self.selected_monitors(&all);
+        let same = !self.screens.is_empty() && now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| a.same_layout(&b.m));
         if same {
+            self.failed = 0;
+            for (s, m) in self.screens.iter_mut().zip(now) {
+                s.m = m;
+            }
             if self.gfx.recover() {
                 for s in &mut self.screens {
                     s.recover_thumbs();
@@ -1271,13 +1298,15 @@ impl App {
             }
             return;
         }
-        self.start_over();
+        self.start_over_with(all);
     }
     pub fn start_over(&mut self) {
-        (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
-        self.grab = crate::input::Grab::None;
+        let all = util::monitors();
+        self.start_over_with(all);
+    }
+    fn start_over_with(&mut self, all: Vec<util::Monitor>) {
         self.gfx.recover();
-        if self.build().is_ok() {
+        if self.build(all).is_ok() {
             if self.failed >= GIVE_BACK {
                 self.take_over();
             } else {
@@ -1287,11 +1316,15 @@ impl App {
         } else {
             self.after(Tick::Display, 2000);
             self.failed += 1;
-            if self.failed == GIVE_BACK && !self.run.trial {
-                // Nothing to show, so nobody should have to do without the real one.
-                keys::stop();
-                tray::stop();
-                taskbar::give_back(Duration::ZERO);
+            if self.failed == GIVE_BACK {
+                self.clear_shown();
+                self.screens.clear();
+                if !self.run.trial {
+                    // Nothing to show, so nobody should have to do without the real one.
+                    keys::stop();
+                    tray::stop();
+                    taskbar::give_back(Duration::ZERO);
+                }
             }
         }
         self.wallpaper();
@@ -1308,11 +1341,12 @@ impl App {
     }
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
-        let on = !self.run.trial && !self.game;
-        let win_only = !self.run.trial && self.game && g.win_key;
+        let active = !self.run.trial && !self.screens.is_empty();
+        let on = active && !self.game;
+        let win_only = active && self.game && g.win_key;
         keys::WIN_ONLY.store(win_only, Relaxed);
         keys::WIN.store(on && g.win_key, Relaxed);
-        let alt_tab = !self.run.trial && g.alt_tab;
+        let alt_tab = active && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
         // The list of Windows does the job when ours has nothing to show.
@@ -1329,14 +1363,14 @@ impl App {
     pub fn take_over(&mut self) {
         self.take_keys();
         let g = &self.st.cfg.general;
-        let on = !self.run.trial;
+        let on = !self.run.trial && !self.screens.is_empty();
         if on && g.replace_taskbar {
             taskbar::hide();
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));
             tray::start(self.link.post(Msg::Tray));
-        } else if on {
+        } else if !self.run.trial {
             tray::stop();
             taskbar::give_back(Duration::ZERO);
             self.st.tray.clear();
@@ -1605,15 +1639,17 @@ impl App {
     /// The screen to open something on when nobody said which.
     pub fn here(&self) -> isize {
         let (x, y) = util::cursor();
-        let m = util::monitor_at(x, y);
-        if self.screens.iter().any(|s| s.m.id == m) {
-            m
-        } else {
-            self.st.monitor
-        }
+        let ids: Vec<isize> = self.screens.iter().map(|s| s.m.id).collect();
+        fallback_monitor(&ids, util::monitor_at(x, y), self.st.monitor)
     }
     pub fn screen(&self, id: isize) -> Option<&Overlay> {
         self.screens.iter().find(|s| s.m.id == id)
+    }
+    /// Picks an active overlay monitor, returning `(monitor_id, kept_requested_monitor)` or `None` if no overlays exist.
+    fn resolve_monitor(&self, requested: Option<isize>) -> Option<(isize, bool)> {
+        let ids: Vec<isize> = self.screens.iter().map(|s| s.m.id).collect();
+        let (x, y) = util::cursor();
+        pick_monitor_id(&ids, requested, self.shown.panel.as_ref().map(|p| p.monitor), util::monitor_at(x, y), self.st.monitor)
     }
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
@@ -1621,11 +1657,7 @@ impl App {
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
-        // A screen that has just lost its bar cannot show anything.
-        let monitor = monitor.filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| match &self.shown.panel {
-            Some(p) => p.monitor,
-            None => self.here(),
-        });
+        let Some((monitor, same_monitor)) = self.resolve_monitor(monitor) else { return };
         let island = match &what {
             What::Widget(i) => *i,
             What::Weather | What::Quick(_) => Island::Status,
@@ -1633,7 +1665,7 @@ impl App {
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,
         };
-        let from = from.or_else(|| {
+        let from = from.filter(|_| same_monitor).or_else(|| {
             let s = self.screen(monitor)?;
             if !self.st.cfg.bar.floating_panels || crate::overlay::panel_owner(&what).is_none() {
                 return s.island(island).or_else(|| s.island(Island::Pill));
@@ -1684,6 +1716,8 @@ impl App {
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        let Some((monitor, same_monitor)) = self.resolve_monitor(Some(monitor)) else { return };
+        let from = if same_monitor { from } else { self.screen(monitor).and_then(|s| s.island(Island::Pill)).unwrap_or_default() };
         self.shown.panel = Some(Panel { what, monitor, from });
         self.shown.tip = None;
         self.soft = true;
@@ -1793,6 +1827,8 @@ impl App {
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
         self.clear_tray_menu();
+        let Some((monitor, same_monitor)) = self.resolve_monitor(Some(monitor)) else { return };
+        let (x, y) = if same_monitor { (x, y) } else { self.screen(monitor).and_then(|s| s.island(Island::Pill)).map_or((0.0, 0.0), |r| (r.cx(), r.y)) };
         self.shown.tip = None;
         self.cancel(Tick::Tip);
         self.focus = None;
@@ -2124,7 +2160,7 @@ impl App {
             }
             self.after(Tick::Restyle, 25);
         }
-        if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
+        if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens || was.bar.screens != now.bar.screens {
             let open = self.shown.panel.clone();
             self.start_over();
             // Stay in the settings while trying things out.
@@ -2261,6 +2297,26 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
     (listening && playing).then_some(incoming)
 }
 
+fn fallback_monitor(active_ids: &[isize], cursor_monitor: isize, state_monitor: isize) -> isize {
+    if active_ids.contains(&cursor_monitor) {
+        cursor_monitor
+    } else if active_ids.contains(&state_monitor) {
+        state_monitor
+    } else {
+        active_ids.first().copied().unwrap_or(0)
+    }
+}
+
+fn pick_monitor_id(active_ids: &[isize], requested: Option<isize>, current_panel: Option<isize>, cursor_monitor: isize, state_monitor: isize) -> Option<(isize, bool)> {
+    if active_ids.is_empty() {
+        return None;
+    }
+    match requested.or(current_panel) {
+        Some(m) if active_ids.contains(&m) => Some((m, true)),
+        _ => Some((fallback_monitor(active_ids, cursor_monitor, state_monitor), false)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2318,5 +2374,14 @@ mod tests {
         assert!(!power_source_changed(base, Some(bat(80, true, false, false, Some(240)))));
         assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
         assert!(!power_source_changed(None, None));
+    }
+
+    #[test]
+    fn panel_monitor_relocates_to_active_screen_and_drops_stale_anchor() {
+        assert_eq!(pick_monitor_id(&[], Some(200), None, 200, 200), None);
+        assert_eq!(pick_monitor_id(&[100, 200], Some(200), None, 200, 100), Some((200, true)));
+        // Screen 200 was just disabled while cursor is still on 200: relocates to 100 and marks anchor stale (`false`).
+        assert_eq!(pick_monitor_id(&[100], Some(200), None, 200, 100), Some((100, false)));
+        assert_eq!(pick_monitor_id(&[100], None, Some(200), 200, 200), Some((100, false)));
     }
 }
