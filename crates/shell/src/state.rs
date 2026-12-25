@@ -209,6 +209,7 @@ pub enum Act {
     Copy(String),
     Town(Town),
     Set(Change),
+    ToggleScreen(String),
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
@@ -360,6 +361,7 @@ pub struct State {
     pub sound: os::audio::Sound,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
+    pub monitors: Vec<os::util::Monitor>,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
@@ -412,6 +414,7 @@ pub struct State {
     pub wifi_ask: Option<String>,
     pub switch: Vec<isize>,
     pub monitor: isize,
+    pub screen_override: bool,
     pub claude_ready: bool,
     pub autostart: bool,
 }
@@ -446,6 +449,7 @@ impl State {
             sound: Default::default(),
             net: Default::default(),
             battery: None,
+            monitors: vec![],
             screens: vec![],
             mode: None,
             plans: vec![],
@@ -489,6 +493,7 @@ impl State {
             wifi_ask: None,
             switch: vec![],
             monitor: 0,
+            screen_override: false,
             claude_ready: false,
             autostart: false,
         }
