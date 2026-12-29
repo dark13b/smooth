@@ -402,7 +402,7 @@ fn read(say: Say, text: &str, today: Date, page: Date) -> Option<Entry> {
     }
     let toks: Vec<&str> = text.split_whitespace().collect();
     // The point of a large Turkish `İ` is a sign of its own when it is small.
-    let low: Vec<String> = toks.iter().map(|t| bare(t).to_lowercase().replace('\u{307}', "")).collect();
+    let low: Vec<String> = toks.iter().map(|t| bare(t).chars().map(digit).flat_map(char::to_lowercase).filter(|&c| c != '\u{307}').collect()).collect();
     let mut day = None;
     let mut minutes = None;
     // The places of the words that make the title.
@@ -510,7 +510,7 @@ fn pointed(word: &str, today: Date) -> Option<Date> {
 }
 /// A word without the signs around it: `tomorrow.`, `3pm!`, `@3pm`. The points of `p.m.` and of `3.` belong to them.
 fn bare(word: &str) -> &str {
-    let word = word.trim_matches([',', ';']);
+    let word = word.trim_matches([',', ';', '،', '؛']);
     let word = word.strip_prefix('@').filter(|w| w.starts_with(|c: char| c.is_ascii_digit())).unwrap_or(word);
     let end = word.trim_end_matches(['.', '!', '?']);
     if word.ends_with('.') && (end.contains('.') || end.bytes().all(|b| b.is_ascii_digit())) {
@@ -519,12 +519,19 @@ fn bare(word: &str) -> &str {
         end
     }
 }
+/// Read Arabic digits in dates and durations without changing the title of an appointment.
+fn digit(c: char) -> char {
+    match c {
+        '٠'..='٩' | '۰'..='۹' => (b'0' + (c as u8 & 15)) as char,
+        _ => c,
+    }
+}
 /// The wide letters and signs of a Chinese or Japanese keyboard as ordinary ones.
 fn narrow(text: &str) -> String {
     let one = |c: char| match c {
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         '\u{3000}' => ' ',
-        c => c,
+        c => digit(c),
     };
     text.chars().map(one).collect()
 }
@@ -623,6 +630,19 @@ mod tests {
     }
     fn some() -> Vec<&'static Words> {
         say(&["en", "pl", "ru"])
+    }
+    #[test]
+    fn arabic_dates_and_timers() {
+        let today = Date::new(2026, 12, 24);
+        let words = say(&["en", "ar"]);
+        let entry = |s| read(&words, s, today, today).unwrap();
+        assert_eq!(entry("اجتماع ٢٠ غدًا، الساعة ٣:٣٠ مساءً"), Entry { title: "اجتماع ٢٠".into(), day: today.add(1), minutes: Some(930) });
+        assert_eq!(entry("موعد بعد غد الساعة ٨ والنصف").minutes, Some(510));
+        assert_eq!(entry("موعد بعد غد").day, today.add(2));
+        assert_eq!(entry("غداء يوم الأحد").day, today.add(3));
+        assert_eq!(entry("رحلة ٥ يناير").day, Date::new(2027, 1, 5));
+        assert_eq!(timer("مؤقت ١٥ دقيقة"), Some(900));
+        assert_eq!(timer("مؤقت لمدة 1 ساعة ٣٠ د"), Some(5400));
     }
     #[test]
     fn understands() {

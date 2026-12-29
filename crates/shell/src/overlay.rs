@@ -1065,7 +1065,8 @@ impl Overlay {
         let Some(tray) = self.surface(Slot::Bar(Island::Tray)).filter(|s| s.rect.inset(-14.0, -14.0).contains(x, y)) else { return TrayDrop::Keep };
         // The gap for the one on the pointer does not count.
         let centres = tray.page.out.spots.iter().filter_map(|p| Some((p.drag.as_ref()?, p.r.cx() + tray.rect.x))).filter(|p| p.0 != key);
-        TrayDrop::Pin(centres.filter(|p| p.1 > x).map(|p| p.0.clone()).next())
+        let rtl = smooth_core::i18n::is_rtl();
+        TrayDrop::Pin(centres.filter(|p| (p.1 > x) != rtl).map(|p| p.0.clone()).next())
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
@@ -1312,7 +1313,9 @@ impl Overlay {
         let time = motion.flight();
         let k = self.scale;
         let pill = self.surface(Slot::Bar(Island::Pill)).filter(|s| !time.is_zero() && self.side.shows(Island::Pill) && matches!(s.what, What::Island(_)))?.rect;
-        let to = px(views::bar::shot_place(st)?.offset(pill.x, pill.y), k);
+        let place = views::bar::shot_place(st)?;
+        let place = if smooth_core::i18n::is_rtl() { place.mirrored(pill.w) } else { place };
+        let to = px(place.offset(pill.x, pill.y), k);
         // As large as the pointer can hold, and all of it on the screen.
         let w = (f.width * k).min(self.m.w as f32 / 3.0);
         let h = w * to.h / to.w;

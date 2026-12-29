@@ -373,6 +373,8 @@ pub(super) fn transport_keys(
     let c = ui.c;
     let m = keys.center(128.0, 32.0);
     let [p, k, n] = [0.0, 48.0, 96.0].map(|x| rect(m.x + x, m.y, 32.0, 32.0));
+    // Media keys keep their direction even when the player moves to the other side.
+    let (p, n) = if ui.p.mirrored { (n, p) } else { (p, n) };
     if let Some(cmd) = prev {
         ui.icon_button(p, g::PREV, tr("Previous"), Act::Media(cmd));
     }

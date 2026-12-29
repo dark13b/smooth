@@ -30,7 +30,7 @@ pub enum Move {
 
 /// An accent written behind its letter, as some keyboards do it.
 fn is_accent(c: char) -> bool {
-    matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{fe20}'..='\u{fe2f}')
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{fe20}'..='\u{fe2f}')
 }
 /// Do the characters before and after position `i` make one sign? An emoji can be several: ❤️ is a heart and a wish for
 /// colour, 👍🏽 a thumb and a skin, 👨‍👩‍👧 three people with joiners in between, and a flag two letters.
@@ -274,6 +274,9 @@ mod tests {
     }
     #[test]
     fn accents_behind_their_letter() {
+        let mut arabic = TextBox::new("رَدٌّ");
+        arabic.go(Move::Left, false);
+        assert_eq!(arabic.caret, 2);
         let mut t = TextBox::new("cafe\u{301}s");
         t.go(Move::Left, false);
         t.go(Move::Left, false);

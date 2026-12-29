@@ -279,7 +279,36 @@ pub enum Kind {
 
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
+        p.mirrored = p.shared().rtl();
         Ui { p, st, c: st.pal, out: Out::default(), ctx }
+    }
+    /// Views lay out from the leading edge. Hit testing, accessibility and the compositor all use
+    /// screen coordinates, so reflect their boxes once, in the same space as the paint pass.
+    pub fn finish(self) -> Out {
+        let mut out = self.out;
+        if !self.p.mirrored {
+            return out;
+        }
+        self.p.mirrored = false;
+        let flip = |r: &mut Rect| *r = r.mirrored(self.p.size.0);
+        out.spots.iter_mut().for_each(|s| flip(&mut s.r));
+        out.sprites.iter_mut().for_each(|s| flip(&mut s.r));
+        out.pin_cells.iter_mut().for_each(flip);
+        out.thumbs.iter_mut().for_each(|t| flip(&mut t.1));
+        out.edits.iter_mut().for_each(|e| flip(&mut e.1));
+        for (r, _) in out.body.iter_mut().chain(&mut out.day).chain(&mut out.ring) {
+            flip(r);
+        }
+        for r in out.leaves.iter_mut().chain(&mut out.caret).chain(&mut out.centre) {
+            flip(r);
+        }
+        for (r, ..) in out.marquee.iter_mut().chain(&mut out.verse) {
+            flip(r);
+        }
+        if let Some((r, _)) = &mut out.wave {
+            flip(r);
+        }
+        out
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
@@ -457,27 +486,39 @@ impl<'a, 'p> Ui<'a, 'p> {
             let prefix: String = shown.chars().take(at).collect();
             self.p.measure(&prefix, size, 400)
         };
-        let caret = x(if on { t.display_caret() } else { t.caret });
-        let preedit = on.then(|| t.preedit_range()).flatten().map(|(l, r)| (x(l), x(r)));
-        let marked = if preedit.is_some() {
-            None
+        let at = if on { t.display_caret() } else { t.caret };
+        let preedit = on.then(|| t.preedit_range()).flatten();
+        let range = preedit.unwrap_or_else(|| t.selection());
+        let (single, runs);
+        let (caret, marked): (_, &[(f32, f32)]) = if self.p.mirrored && !shown.is_empty() {
+            let caret;
+            (caret, runs) = self.p.shared().rtl_edit(&shown, size, at, range);
+            (caret, &runs)
         } else {
-            let m = t.selection();
-            (m.0 != m.1).then(|| (x(m.0), x(m.1)))
+            single = (range.0 != range.1).then(|| {
+                let start = x(range.0);
+                (start, x(range.1) - start)
+            });
+            (x(at), single.as_slice())
         };
         // Keep the caret in view.
         let shift = (caret - a.w + 4.0).max(0.0);
         self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size));
         self.p.clip(a.inset(-1.0, 0.0));
-        if let Some((l, r)) = marked.filter(|_| on) {
-            self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
+        if on && preedit.is_none() {
+            for &(l, w) in marked {
+                self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, w, size * 1.5), 4.0, self.c.accent.alpha(0.35));
+            }
         }
         if !shown.is_empty() {
-            self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
+            let width = if self.p.mirrored { self.p.measure(&shown, size, 400).ceil() + 2.0 } else { a.w + shift + 1000.0 };
+            self.text(&shown, rect(a.x - shift, a.y, width, a.h), size, 400, self.c.text);
         }
-        if let Some((l, r)) = preedit {
+        if preedit.is_some() {
             let y = a.cy() + size * 0.65;
-            self.p.fill(rect(a.x + l - shift, y, (r - l).max(2.0), 1.5), 0.75, self.c.accent.alpha(0.85));
+            for &(l, w) in marked {
+                self.p.fill(rect(a.x + l - shift, y, w.max(2.0), 1.5), 0.75, self.c.accent.alpha(0.85));
+            }
         }
         self.p.unclip();
         if on {
@@ -621,7 +662,7 @@ pub mod tests {
                 p.inner(rect(0.0, 0.0, w, h), |p| {
                     let mut ui = Ui::new(p, st, ctx);
                     view(&mut ui);
-                    out = ui.out;
+                    out = ui.finish();
                 })
             };
             self.gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, paint).unwrap();
@@ -633,6 +674,32 @@ pub mod tests {
     }
     pub fn screen(h: f32) -> Ctx {
         Ctx { apps: 0, monitor: 0, w: 1920.0, h }
+    }
+
+    #[test]
+    fn rtl_fields_use_the_shaped_line_for_the_caret_and_selection() {
+        let easel = Easel::new();
+        let sh = &easel.gfx.shared;
+        sh.set_locale("ar", true);
+        let mut st = state();
+        st.field = Some(Field::Agenda);
+        let field = |st: &State| easel.draw(st, screen(1080.0), (300.0, 40.0), |ui| ui.field(rect(0.0, 0.0, 300.0, 40.0), Field::Agenda, "إضافة", Some(g::ADD), 14.0));
+        let start = field(&st).caret.unwrap().right();
+        assert_eq!(start, 260.0);
+        let text = "عَرَبي";
+        st.drafts.insert(Field::Agenda, TextBox::new(text));
+        let out = field(&st);
+        assert!(out.spots.iter().any(|s| matches!(s.act, Act::Submit(_)) && s.r.contains(277.0, 20.0)));
+        let end = out.caret.unwrap().right();
+        assert!((start - end - sh.measure(text, 14.0, 400, None).0).abs() < 0.5);
+        assert_eq!(sh.char_at(text, 14.0, 400, end - start), text.chars().count());
+        let mixed = "ملف ABC 123";
+        let (x, runs) = sh.rtl_edit(mixed, 14.0, 6, (0, 6));
+        assert!(runs.len() >= 2 && runs.iter().all(|r| r.1 > 0.0));
+        assert_eq!(sh.char_at(mixed, 14.0, 400, -x), 6);
+        assert!(!sh.rtl_text(r"C:\Users\علي\readme.txt"));
+        sh.set_locale("en", false);
+        assert!(field(&st).spots.iter().any(|s| matches!(s.act, Act::Submit(_)) && s.r.contains(23.0, 20.0)));
     }
 
     #[test]

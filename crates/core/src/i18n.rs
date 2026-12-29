@@ -2,7 +2,8 @@
 //!
 //! A language is one file in `lang/` plus one line in `LOCALES`. The file holds `@meta = value` lines (how the language
 //! names its days and months, which plural rule it follows) and `English = translation` lines. Forms of a number
-//! are a line with `one|many` as the key and one form per `|` as the value. The number goes in front, or where a form has `{}`.
+//! are a line with `one|many` as the key and one form per `|` as the value. The number goes where a form has `{}`.
+//! Without it the number goes in front, except in Arabic, where the word alone can tell the number.
 //!
 //! The `@add_` lines are what somebody writes in that language when they add an appointment or a timer: words or phrases with
 //! commas between them. They are understood next to the English ones.
@@ -32,6 +33,8 @@ enum Rule {
     Polish,
     /// 1 and 21, 2-4 and 22-24, the rest, with the teens as the rest.
     EastSlavic,
+    /// Zero, one, two, few, many, other. Each form says where (and whether) to print the number.
+    Arabic,
 }
 impl Rule {
     fn form(self, n: u64) -> usize {
@@ -48,6 +51,10 @@ impl Rule {
             (Rule::EastSlavic, 1, t) if t != 11 => 0,
             (Rule::Polish | Rule::EastSlavic, 2..=4, t) if !(12..=14).contains(&t) => 1,
             (Rule::Polish | Rule::EastSlavic, ..) => 2,
+            (Rule::Arabic, ..) if n <= 2 => n as usize,
+            (Rule::Arabic, _, 3..=10) => 3,
+            (Rule::Arabic, _, 11..=99) => 4,
+            (Rule::Arabic, ..) => 5,
         }
     }
     #[cfg(test)]
@@ -56,6 +63,7 @@ impl Rule {
             Rule::One => 1,
             Rule::OneOther | Rule::French => 2,
             Rule::Czech | Rule::Polish | Rule::EastSlavic => 3,
+            Rule::Arabic => 6,
         }
     }
 }
@@ -245,6 +253,7 @@ impl Head {
                         "czech" => Rule::Czech,
                         "polish" => Rule::Polish,
                         "east-slavic" => Rule::EastSlavic,
+                        "arabic" => Rule::Arabic,
                         _ => Rule::OneOther,
                     }
                 }
@@ -321,6 +330,9 @@ impl Locale {
     pub fn name(&self) -> &'static str {
         self.head().name
     }
+    pub fn is_rtl(&self) -> bool {
+        self.code == "ar"
+    }
 }
 
 macro_rules! languages {
@@ -333,7 +345,7 @@ macro_rules! languages {
     };
 }
 // English first, then by name. A new language is added here and gets its file in `lang/`.
-languages!("en" "cs" "de" "es" "fr" "it" "hu" "pl" "pt" "vi" "tr" "ru" "ja" "zh-cn" "zh-tw" "ko");
+languages!("en" "cs" "de" "es" "fr" "it" "hu" "pl" "pt" "vi" "tr" "ru" "ar" "ja" "zh-cn" "zh-tw" "ko");
 
 pub fn locales() -> &'static [Locale] {
     &LOCALES
@@ -354,6 +366,9 @@ pub fn set_language(code: &str) {
 }
 pub fn language_code() -> &'static str {
     current().code
+}
+pub fn is_rtl() -> bool {
+    current().is_rtl()
 }
 /// The tag of the language in use, for what draws the letters: the same sign looks different in Chinese and Japanese.
 pub fn tag() -> &'static str {
@@ -409,6 +424,7 @@ pub fn plural(n: u64, one: &str, many: &str) -> String {
     let form = c.texts().forms.get(format!("{one}|{many}").as_str()).and_then(|f| f.get(c.head().rule.form(n)).copied());
     match form.unwrap_or(if n == 1 { one } else { many }) {
         f if f.contains("{}") => f.replace("{}", &n.to_string()),
+        f if form.is_some() && c.head().rule == Rule::Arabic => f.to_string(),
         f => format!("{n} {f}"),
     }
 }
@@ -516,6 +532,22 @@ mod tests {
 
         set_language("klingon");
         assert_eq!(language_code(), "en");
+    }
+    #[test]
+    fn arabic() {
+        let _g = alone();
+        assert_eq!(["ar", "ar-IQ", "AR_sa", "ar-EG"].map(detect), ["ar"; 4]);
+        assert_eq!(locales().iter().filter(|l| l.is_rtl()).map(|l| l.code).collect::<Vec<_>>(), ["ar"]);
+        assert_eq!([0, 1, 2, 3, 10, 11, 99, 100, 101, 102, 103, 111].map(|n| Rule::Arabic.form(n)), [0, 1, 2, 3, 3, 4, 4, 5, 5, 5, 3, 4]);
+        set_language("ar");
+        assert!(is_rtl());
+        assert_eq!(tag(), "ar");
+        assert_eq!(tr("Settings"), "الإعدادات");
+        assert_eq!(long_date(crate::date::Date::new(2026, 12, 24)), "الخميس، 24 ديسمبر");
+        assert_eq!([0, 1, 2, 7, 18, 102].map(|n| plural(n, "day", "days")), ["لا أيام", "يوم واحد", "يومان", "7 أيام", "18 يومًا", "102 يوم"]);
+        assert_eq!(plural(2, "thing", "things"), "2 things");
+        set_language("en");
+        assert!(!is_rtl());
     }
     #[test]
     fn the_system_language_and_the_choice() {

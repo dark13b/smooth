@@ -4,6 +4,7 @@ use crate::ui::Ctx;
 use crate::views::bar;
 use smooth_compose::painter::Shared;
 use smooth_core::config::{Bar, Corner, Edge, Island, Zone};
+use smooth_core::i18n::is_rtl;
 use smooth_core::layout::{fit_apps, grow, make_room, rows, Item, Placed};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
@@ -26,7 +27,7 @@ pub fn sink(st: &State) -> f32 {
     ((st.cfg.bar.distance - 4.0) / 2.0).round()
 }
 
-/// Places in units of the interface, on a screen of `w`×`h` such units, from left to right. Fills in `ctx.apps`.
+/// Places in units of the interface, on a screen of `w`×`h` such units, in reading order. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
     let bar = &st.cfg.bar;
@@ -90,7 +91,11 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         // Panels grow away from the edge.
         (p.kind, rect(p.x, if bottom { line + rest / 2.0 - h } else { line - rest / 2.0 }, p.w, h))
     };
-    placed.into_iter().map(place).collect()
+    let mut row: Vec<_> = placed.into_iter().map(place).collect();
+    if is_rtl() {
+        smooth_core::layout::mirror_row(&mut row, ctx.w);
+    }
+    row
 }
 
 /// How far from the edge a floating panel starts. Keeps the whole row clear, even when a notification makes the pill taller.
@@ -124,17 +129,25 @@ pub fn no_room(st: &State, sh: &Shared, mut ctx: Ctx) -> Vec<Island> {
 }
 /// Where a pill of that width goes when it comes out without the others: into the middle, or to its end of the bar.
 pub fn alone(st: &State, ctx: Ctx, w: f32) -> f32 {
-    match st.cfg.bar.zone(Island::Pill) {
+    let x = match st.cfg.bar.zone(Island::Pill) {
         Some(Zone::Left) => st.cfg.bar.distance,
         Some(Zone::Right) => (ctx.w - st.cfg.bar.distance - w).floor(),
         _ => ((ctx.w - w) / 2.0).round(),
+    };
+    if is_rtl() {
+        ctx.w - x - w
+    } else {
+        x
     }
 }
 /// Keep an open panel where it is although its row has become wider or narrower.
 pub fn hold(st: &State, ctx: Ctx, places: &mut Vec<(Island, Rect)>, i: Island, x: f32) {
     let zone = |k: Island| st.cfg.bar.zone(k);
     let Some(dx) = places.iter().find(|p| p.0 == i).map(|p| x - p.1.x).filter(|dx| *dx != 0.0) else { return };
-    let row: Vec<_> = places.iter().map(|(k, r)| Placed { kind: *k, x: r.x + if zone(*k) == zone(i) { dx } else { 0.0 }, w: r.w }).collect();
+    let mut row: Vec<_> = places.iter().map(|(k, r)| Placed { kind: *k, x: r.x + if zone(*k) == zone(i) { dx } else { 0.0 }, w: r.w }).collect();
+    if is_rtl() {
+        row.reverse(); // make_room works in screen order.
+    }
     let Some(panel) = row.iter().find(|p| p.kind == i) else { return };
     let row = make_room(&row, *panel, ctx.w, GAP, st.cfg.bar.distance);
     places.retain_mut(|(k, r)| row.iter().find(|p| p.kind == *k).map(|p| r.x = p.x).is_some());
@@ -163,6 +176,7 @@ pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
         return above(st, ctx, rect(x, if bottom { ctx.h - strip } else { strip }, 0.0, 0.0), s, 4.0);
     }
     let top = if y + s.1 > ctx.h - MARGIN { y - s.1 } else { y };
+    let x = if is_rtl() { x - s.0 } else { x };
     rect(x.clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN)), top.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
 }
 /// The same place on an island that slides back because the panel next to it closes.

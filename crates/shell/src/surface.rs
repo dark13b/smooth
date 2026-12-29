@@ -196,7 +196,7 @@ impl Body {
                     } else {
                         views::body(&mut ui, w);
                     }
-                    *out = ui.out;
+                    *out = ui.finish();
                 })
             })?;
             if fresh {
@@ -594,7 +594,7 @@ impl Page {
         self.chrome.paint(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
             views::draw(&mut ui, w);
-            out = ui.out;
+            out = ui.finish();
         })?;
         self.out = out;
         self.parts(cx, soft)?;
@@ -949,7 +949,8 @@ impl Page {
         let b = self.body.as_ref().filter(|b| b.area.contains(x, y))?;
         let (x, y) = (x - b.area.x, y - b.area.y + b.scroll);
         let (i, r) = b.out.pin_cells.iter().enumerate().find(|(_, r)| r.contains(x, y))?;
-        Some(Zone::at(i, (x - r.x) / r.w, (y - r.y) / r.h))
+        let dx = if smooth_core::i18n::is_rtl() { r.right() - x } else { x - r.x };
+        Some(Zone::at(i, dx / r.w, (y - r.y) / r.h))
     }
     pub fn spot(&self, p: Place) -> Option<&Spot> {
         match p {

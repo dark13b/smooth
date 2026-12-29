@@ -11,6 +11,10 @@ pub const fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 impl Rect {
+    /// Reflect the box across the middle of its container, keeping its contents upright.
+    pub fn mirrored(self, width: f32) -> Rect {
+        Rect { x: width - self.right(), ..self }
+    }
     pub fn right(&self) -> f32 {
         self.x + self.w
     }

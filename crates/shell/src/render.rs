@@ -38,7 +38,7 @@ pub fn run(args: &[String]) -> Result<()> {
         let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
         smooth_core::i18n::set_language(args.iter().find(|a| smooth_core::i18n::find(a).is_some()).map_or("en", |a| a.as_str()));
         let gfx = Gfx::new()?;
-        gfx.shared.set_locale(smooth_core::i18n::tag());
+        gfx.shared.set_locale(smooth_core::i18n::tag(), smooth_core::i18n::is_rtl());
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let screen = val("screen").and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).unwrap_or((1920.0, 1080.0));
         crate::icons::LIGHT.store(has("light"), std::sync::atomic::Ordering::Relaxed);
@@ -489,6 +489,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             }
             Some(("widget", i)) => What::Widget(island(i)?),
             Some(("pill", mode)) => {
+                // An upcoming appointment would take precedence over the agent notice.
+                if matches!(mode, "agent" | "agents") {
+                    quiet(st);
+                }
                 if !mode.starts_with("music") {
                     st.track = None;
                 }
@@ -660,7 +664,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
                     p.inner(rect(0.0, 0.0, r.w, r.h), |p| {
                         let mut ui = Ui::new(p, &st, ctx);
                         views::draw(&mut ui, &what);
-                        out = ui.out;
+                        out = ui.finish();
                     });
                     if let Some((a, h)) = out.body {
                         p.clip(a);
@@ -739,7 +743,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
     p.inner(r, |p| {
         let mut ui = Ui::new(p, st, ctx);
         views::draw(&mut ui, w);
-        out = ui.out;
+        out = ui.finish();
         if let Some((r, q)) = out.ring {
             p.stroke(r, q, 2.0, st.pal.accent);
         }
@@ -782,7 +786,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
                         }
                     }
                 }
-                let o = ui.out;
+                let o = ui.finish();
                 if let Some((r, q)) = o.ring {
                     p.stroke(r, q, 2.0, st.pal.accent);
                 }

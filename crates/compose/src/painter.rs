@@ -3,7 +3,7 @@
 use crate::gfx::Gfx;
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use windows::core::*;
@@ -35,7 +35,8 @@ pub struct TextStyle {
     pub wrap: bool,
 }
 
-type Key = (u32, u16, Align, bool, bool);
+type Key = (u32, u16, Align, bool, bool, bool);
+const LINE_WIDTH: f32 = 1e5;
 
 /// Fonts; the same for every device.
 pub struct Shared {
@@ -45,6 +46,7 @@ pub struct Shared {
     family: RefCell<(HSTRING, HSTRING)>,
     /// The language of the texts. It decides which typeface stands in for signs that the chosen one does not have.
     locale: RefCell<HSTRING>,
+    rtl: Cell<bool>,
     round: ID2D1StrokeStyle,
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
@@ -72,6 +74,7 @@ impl Shared {
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
                 locale: Default::default(),
+                rtl: Cell::new(false),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
             };
             s.old_icons = !s.has_family(ICONS);
@@ -90,12 +93,19 @@ impl Shared {
         self.cut.replace(Some(Default::default())).into_iter().flatten().collect()
     }
     /// A tag such as `ja-JP`.
-    pub fn set_locale(&self, tag: &str) {
-        if *self.locale.borrow() != tag {
+    pub fn set_locale(&self, tag: &str, rtl: bool) {
+        if self.rtl.replace(rtl) != rtl || *self.locale.borrow() != tag {
             *self.locale.borrow_mut() = tag.into();
             self.formats.borrow_mut().clear();
             self.widths.borrow_mut().clear();
         }
+    }
+    pub fn rtl(&self) -> bool {
+        self.rtl.get()
+    }
+    /// Keep paths, numbers and Latin titles in their own direction even in a right-aligned field.
+    pub fn rtl_text(&self, text: &str) -> bool {
+        self.rtl() && text.chars().find(|c| c.is_alphabetic()).is_some_and(|c| matches!(c, '\u{600}'..='\u{8ff}' | '\u{fb50}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}'))
     }
     /// The typefaces there are, by the names they have in the language of the texts. Those made of signs are left out, since
     /// nobody could read anything in them.
@@ -133,8 +143,8 @@ impl Shared {
             self.dwrite.GetSystemFontCollection(&mut c, false).is_ok() && c.is_some_and(|c: IDWriteFontCollection| c.FindFamilyName(&HSTRING::from(name), &mut i, &mut ok).is_ok()) && ok.as_bool()
         }
     }
-    fn format(&self, size: f32, weight: u16, align: Align, wrap: bool, icon: bool) -> Result<IDWriteTextFormat> {
-        let key = ((size * 100.0) as u32, weight, align, wrap, icon);
+    fn format(&self, size: f32, weight: u16, align: Align, wrap: bool, icon: bool, rtl: bool) -> Result<IDWriteTextFormat> {
+        let key = ((size * 100.0) as u32, weight, align, wrap, icon, rtl);
         if let Some(f) = self.formats.borrow().get(&key) {
             return Ok(f.clone());
         }
@@ -148,10 +158,15 @@ impl Shared {
                 fam.0.clone()
             };
             let f = self.dwrite.CreateTextFormat(&name, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &*self.locale.borrow())?;
+            if rtl {
+                f.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+            }
+            // Left and right in the views mean start and end of the row, even for an embedded LTR paragraph.
+            let leading = if rtl == self.rtl() { Align::Left } else { Align::Right };
             f.SetTextAlignment(match align {
-                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                _ if align == leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+                _ => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
             f.SetParagraphAlignment(if wrap { DWRITE_PARAGRAPH_ALIGNMENT_NEAR } else { DWRITE_PARAGRAPH_ALIGNMENT_CENTER })?;
             f.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
@@ -165,8 +180,8 @@ impl Shared {
     }
     fn layout(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> Result<IDWriteTextLayout> {
         unsafe {
-            let f = self.format(size, weight, Align::Left, wrap.is_some(), false)?;
-            let l = self.dwrite.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(), &f, wrap.unwrap_or(1e5), 1e5)?;
+            let f = self.format(size, weight, Align::Left, wrap.is_some(), false, self.rtl_text(text))?;
+            let l = self.dwrite.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(), &f, wrap.unwrap_or(LINE_WIDTH), 1e5)?;
             l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX })?;
             Ok(l)
         }
@@ -199,11 +214,36 @@ impl Shared {
             0.0
         }
     }
-    /// Which character is at `x`.
+    /// Distances from the right edge, measured on the whole shaped line. A logical selection can span
+    /// several disjoint runs. DirectWrite counts UTF-16 units, the editor counts characters.
+    pub fn rtl_edit(&self, text: &str, size: f32, caret: usize, range: (usize, usize)) -> (f32, Vec<(f32, f32)>) {
+        let Ok(l) = self.layout(text, size, 400, None) else { return Default::default() };
+        let pos = |at| text.chars().take(at).map(char::len_utf16).sum::<usize>() as u32;
+        let mut runs = Vec::new();
+        let (mut x, mut y, mut m) = (LINE_WIDTH, 0.0, DWRITE_HIT_TEST_METRICS::default());
+        unsafe {
+            // At the end of an embedded run, follow the last typed character.
+            let at = pos(caret);
+            let _ = l.HitTestTextPosition(at.saturating_sub(1), at > 0, &mut x, &mut y, &mut m);
+            if range.0 < range.1 {
+                let start = pos(range.0);
+                let len = pos(range.1) - start;
+                let mut count = 0;
+                let _ = l.HitTestTextRange(start, len, 0.0, 0.0, None, &mut count);
+                let mut boxes = vec![m; count as usize];
+                if l.HitTestTextRange(start, len, 0.0, 0.0, Some(&mut boxes), &mut count).is_ok() {
+                    runs.extend(boxes.iter().map(|b| (LINE_WIDTH - b.left - b.width, b.width)));
+                }
+            }
+        }
+        (LINE_WIDTH - x, runs)
+    }
+    /// Which character is at x, relative to the leading edge of the field.
     pub fn char_at(&self, text: &str, size: f32, weight: u16, x: f32) -> usize {
         unsafe {
             let (mut trail, mut inside, mut m) = (BOOL(0), BOOL(0), DWRITE_HIT_TEST_METRICS::default());
             let Ok(l) = self.layout(text, size, weight, None) else { return 0 };
+            let x = if self.rtl() { LINE_WIDTH + x } else { x };
             if l.HitTestPoint(x, 1.0, &mut trail, &mut inside, &mut m).is_err() {
                 return 0;
             }
@@ -241,6 +281,8 @@ pub struct Painter<'a> {
     base: Matrix3x2,
     pub scale: f32,
     pub size: (f32, f32),
+    /// Only inside a view. Composition layers and the screen already use physical coordinates.
+    pub mirrored: bool,
     /// What can be seen of the area; anything outside is not worth drawing.
     seen: Rect,
     clips: Vec<Rect>,
@@ -262,7 +304,21 @@ impl<'a> Painter<'a> {
             dc.SetTransform(&base);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
-        Self { dc, gfx, base, scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![] }
+        Self { dc, gfx, base, scale, size, mirrored: false, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![] }
+    }
+    fn physical(&self, a: Rect) -> Rect {
+        if self.mirrored {
+            a.mirrored(self.size.0)
+        } else {
+            a
+        }
+    }
+    fn x(&self, x: f32) -> f32 {
+        if self.mirrored {
+            self.size.0 - x
+        } else {
+            x
+        }
     }
     pub fn shared(&self) -> &'a Shared {
         &self.gfx.shared
@@ -290,18 +346,20 @@ impl<'a> Painter<'a> {
         }
         let q = radius.min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
-            unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
+            unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(self.physical(a)), radiusX: q, radiusY: q }, &b) }
         }
     }
     pub fn fill_gradient(&self, a: Rect, radius: f32, stops: &[(f32, Color)], horizontal: bool) {
+        let a = self.physical(a);
         let q = radius.min(a.w / 2.0).min(a.h / 2.0);
         let end = if horizontal { (a.right(), a.y) } else { (a.x, a.bottom()) };
-        if let Some(b) = self.gradient(stops, (a.x, a.y), end) {
+        let (start, end) = if horizontal && self.mirrored { (end, (a.x, a.y)) } else { ((a.x, a.y), end) };
+        if let Some(b) = self.gradient(stops, start, end) {
             unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
         }
     }
     pub fn stroke(&self, a: Rect, radius: f32, width: f32, col: Color) {
-        let a = a.inset(width / 2.0, width / 2.0);
+        let a = self.physical(a).inset(width / 2.0, width / 2.0);
         let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
             unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
@@ -309,7 +367,7 @@ impl<'a> Painter<'a> {
     }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
         if let Some(b) = self.brush(col) {
-            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b) }
+            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(self.x(x), y), radiusX: radius, radiusY: radius }, &b) }
         }
     }
     fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry1> {
@@ -324,6 +382,7 @@ impl<'a> Painter<'a> {
     /// An arc from twelve o'clock, clockwise; `from` and `to` in 0..=1.
     #[allow(clippy::too_many_arguments)]
     pub fn arc(&self, x: f32, y: f32, radius: f32, width: f32, from: f32, to: f32, col: Color) {
+        let x = self.x(x);
         let len = (to - from).clamp(0.0, 1.0);
         if len <= 0.002 {
             return;
@@ -360,6 +419,7 @@ impl<'a> Painter<'a> {
     }
     /// A smooth line through `values` (0..=1, left to right), optionally with a soft fill below.
     pub fn chart(&self, a: Rect, values: &[f32], width: f32, col: Color, fill: bool) {
+        let a = self.physical(a);
         if values.len() < 2 {
             return;
         }
@@ -407,11 +467,18 @@ impl<'a> Painter<'a> {
         let Some(b) = self.brush(t.color) else { return };
         unsafe {
             let sh = &self.gfx.shared;
-            let Ok(f) = sh.format(t.size, t.weight, t.align, t.wrap, false) else { return };
+            let a = self.physical(a);
+            let rtl = sh.rtl_text(s);
+            let Ok(f) = sh.format(t.size, t.weight, t.align, t.wrap, false, rtl) else { return };
             let utf: Vec<u16> = s.encode_utf16().collect();
             let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
-            self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            // Keep ellipsis trimming, but let Arabic vowel marks extend past a tight line box.
+            let mut options = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+            if !sh.rtl() {
+                options |= D2D1_DRAW_TEXT_OPTIONS_CLIP;
+            }
+            self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, options);
         }
     }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
@@ -429,9 +496,16 @@ impl<'a> Painter<'a> {
         let Some(b) = self.brush(col) else { return };
         unsafe {
             let sh = &self.gfx.shared;
-            let Ok(f) = sh.format(size, 400, Align::Center, false, true) else { return };
+            let Ok(f) = sh.format(size, 400, Align::Center, false, true, false) else { return };
             let mut buf = [0u16; 2];
-            let mut grow = a.inset(-size, -size);
+            let mut grow = self.physical(a).inset(-size, -size);
+            // Segoe Fluent navigation chevrons and the back arrow.
+            let glyph = match (self.mirrored, glyph) {
+                (true, '\u{e76c}') => '\u{e76b}',
+                (true, '\u{e76b}') => '\u{e76c}',
+                (true, '\u{e72b}') => '\u{e72a}',
+                _ => glyph,
+            };
             let glyph = match glyph {
                 '\u{eea0}' if sh.old_icons => '\u{e7f1}',
                 '\u{ed1a}' if sh.old_icons => '\u{e7b3}',
@@ -476,6 +550,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let Some(img) = self.upload(b) else { return };
+        let a = self.physical(a);
         let k = (a.w / b.w as f32).max(a.h / b.h as f32);
         let (w, h) = (b.w as f32 * k, b.h as f32 * k);
         let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: a.cx() - w / 2.0, M32: a.cy() - h / 2.0 };
@@ -494,7 +569,7 @@ impl<'a> Painter<'a> {
         }
         let Some(img) = self.upload(b) else { return };
         let k = (a.w / b.w as f32).min(a.h / b.h as f32);
-        let to = r(a.center(b.w as f32 * k, b.h as f32 * k));
+        let to = r(self.physical(a).center(b.w as f32 * k, b.h as f32 * k));
         unsafe { self.dc.DrawBitmap(&img, Some(&to), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
     }
     /// Draw inside `r` as if it were a painter of its own.
@@ -508,7 +583,7 @@ impl<'a> Painter<'a> {
         unsafe { self.dc.SetTransform(&self.base) }
     }
     pub fn clip(&mut self, a: Rect) {
-        unsafe { self.dc.PushAxisAlignedClip(&r(a), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) }
+        unsafe { self.dc.PushAxisAlignedClip(&r(self.physical(a)), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) }
         self.clips.push(self.seen);
         let s = self.seen;
         let (x, y) = (s.x.max(a.x), s.y.max(a.y));

@@ -24,6 +24,7 @@ pub fn fold(c: char) -> char {
         'ź' | 'ż' | 'ž' => 'z',
         'ý' | 'ÿ' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
         'ё' => 'е',
+        'أ' | 'إ' | 'آ' => 'ا',
         c => c,
     }
 }
@@ -41,7 +42,7 @@ fn both(c: char) -> Option<[char; 2]> {
 }
 /// Some keyboards write an accent behind its letter, as a character of its own.
 fn accent(c: &char) -> bool {
-    matches!(c, '\u{300}'..='\u{36f}')
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{64b}'..='\u{652}' | 'ـ')
 }
 fn letters(text: &str) -> Vec<char> {
     let mut out = Vec::with_capacity(text.len());
@@ -107,7 +108,7 @@ fn rank(query: &str, name: &str, slips: bool) -> Option<i32> {
 
 /// Whether each word of `query` is somewhere in one of the texts.
 pub fn mentions(query: &str, texts: &[&str]) -> bool {
-    let low = |s: &str| s.chars().map(fold).collect::<String>();
+    let low = |s: &str| s.chars().filter(|c| !accent(c)).map(fold).collect::<String>();
     let texts: Vec<String> = texts.iter().map(|t| low(t)).collect();
     query.split_whitespace().all(|w| texts.iter().any(|t| t.contains(&low(w))))
 }
@@ -271,6 +272,7 @@ mod tests {
         let row = ["Automatyczne ukrywanie", "Hide by itself", "Dotknij krawędzi"];
         assert!(["ukryw", "HIDE", "krawedzi hide", " "].iter().all(|q| mentions(q, &row)));
         assert!(!mentions("hide clock", &row));
+        assert!(mentions("اعدادات", &["الإعدادات"]));
     }
     #[test]
     fn ranks() {
@@ -312,6 +314,7 @@ mod tests {
             ("trinh duyet", "Trình duyệt"),
             ("dieu khien", "Điều khiển"),
             ("елка", "Ёлка"),
+            ("اشعارات", "إشـعَارات"),
         ] {
             assert!(score(typed, name).is_some(), "{typed}");
             assert_eq!(score(typed, name), score(name, name), "{typed}");

@@ -950,7 +950,8 @@ pub fn greeting(st: &State) -> String {
     if name.is_empty() {
         hello.into()
     } else {
-        format!("{hello}, {name}")
+        let comma = if smooth_core::i18n::is_rtl() { '،' } else { ',' };
+        format!("{hello}{comma} {name}")
     }
 }
 /// What the pill says while nothing is going on.
@@ -1064,7 +1065,8 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 _ if waits => plural(n, "agent waits for you", "agents wait for you"),
                 _ => plural(n, "agent at work", "agents at work"),
             };
-            let w = f.sh.measure(&title, 13.0, 600, None).0.ceil() + 2.0;
+            let status = if n == 1 { f.wide(doing(a.phase), 11.5, 400) } else { 0.0 };
+            let w = f.wide(&title, 13.0, 600).max(status).ceil() + 2.0;
             f.add(w.clamp(60.0, 230.0), |ui, r| {
                 if n > 1 {
                     return ui.text(&title, r, 13.0, 600, if waits { c.warn } else { c.text });
@@ -1120,7 +1122,11 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 step
             };
             let play = if t.playing { (g::PAUSE, tr("Pause")) } else { (g::PLAY, tr("Play")) };
-            for (can, glyph, label, cmd) in [(t.can_prev, g::PREV, tr("Previous"), Cmd::Prev), (true, play.0, play.1, Cmd::Toggle), (t.can_next, g::NEXT, tr("Next"), Cmd::Next)] {
+            let mut buttons = [(t.can_prev, g::PREV, tr("Previous"), Cmd::Prev), (true, play.0, play.1, Cmd::Toggle), (t.can_next, g::NEXT, tr("Next"), Cmd::Next)];
+            if f.sh.rtl() {
+                buttons.reverse();
+            }
+            for (can, glyph, label, cmd) in buttons {
                 f.add(step, |ui, r| {
                     let r = r.center(30.0, 30.0);
                     if can {

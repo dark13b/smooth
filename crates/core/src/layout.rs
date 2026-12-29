@@ -2,6 +2,13 @@
 
 use crate::{rect, Rect};
 
+/// Keep the order used for dragging and keyboard access, and place its first island on the right.
+pub fn mirror_row<K>(row: &mut [(K, Rect)], width: f32) {
+    for (_, r) in row {
+        *r = r.mirrored(width);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Item<K> {
     pub kind: K,
@@ -183,6 +190,18 @@ pub fn above_keyboard(screen: (i32, i32, i32, i32), keyboard: (i32, i32, i32, i3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_to_left_keeps_the_gaps_and_hit_boxes() {
+        let original = [(1, rect(8.0, 2.0, 42.0, 30.0)), (2, rect(58.0, 0.0, 80.0, 34.0))];
+        let mut row = original;
+        mirror_row(&mut row, 200.0);
+        assert_eq!(row[0], (1, rect(150.0, 2.0, 42.0, 30.0)));
+        assert_eq!(row[0].1.x - row[1].1.right(), 8.0);
+        assert!(row[1].1.contains(70.0, 10.0));
+        mirror_row(&mut row, 200.0);
+        assert_eq!(row, original);
+    }
     #[test]
     fn a_docked_keyboard_takes_room_and_a_floating_one_does_not() {
         let screen = (0, 0, 2880, 1920);

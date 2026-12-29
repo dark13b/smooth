@@ -1863,7 +1863,7 @@ impl App {
         let (cfg, sys) = (&self.st.cfg, self.st.look);
         smooth_core::i18n::set_language(smooth_core::i18n::resolve(&cfg.general.language, sys.language));
         smooth_core::i18n::set_typed(&util::typed_languages());
-        self.gfx.shared.set_locale(smooth_core::i18n::tag());
+        self.gfx.shared.set_locale(smooth_core::i18n::tag(), smooth_core::i18n::is_rtl());
         let dark = match cfg.look.theme {
             Theme::Dark => true,
             Theme::Light => false,

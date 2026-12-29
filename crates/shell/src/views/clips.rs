@@ -239,7 +239,11 @@ pub fn title(i: &StashItem) -> String {
 /// A few words more.
 pub fn about(i: &StashItem) -> String {
     match &i.kind {
-        StashKind::Image(_) => i.picture.map_or(String::new(), |p| format!("{} × {}", p.w, p.h)),
+        StashKind::Image(_) => i.picture.map_or(String::new(), |p| {
+            // Keep width before height even beside an Arabic time.
+            let mark = if smooth_core::i18n::is_rtl() { "\u{200e}" } else { "" };
+            format!("{mark}{} × {}", p.w, p.h)
+        }),
         StashKind::Code { from, .. } => tr("Code from {}").replace("{}", from),
         StashKind::Text(t) => match t.chars().filter(|c| !c.is_whitespace()).count() {
             n if n > 60 && i.link().is_none() => plural(n as u64, "character", "characters"),
@@ -398,7 +402,8 @@ fn squares(ui: &Ui, q: &Code, a: Rect) {
     for y in 0..q.size {
         let mut x = 0;
         while x < q.size {
-            let run = (x..q.size).take_while(|x| q.dark(*x, y)).count();
+            // The panel changes direction, the code must not.
+            let run = (x..q.size).take_while(|x| q.dark(if ui.p.mirrored { q.size - 1 - *x } else { *x }, y)).count();
             if run > 0 {
                 // A little too large, so that no light comes through between two of them.
                 ui.p.fill(rect(a.x + (x + 4) as f32 * k, a.y + (y + 4) as f32 * k, run as f32 * k + 0.2, k + 0.2), 0.0, Color::BLACK);

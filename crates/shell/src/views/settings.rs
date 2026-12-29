@@ -697,7 +697,8 @@ fn islands(l: &mut List) {
     }
     for i in Island::ALL.iter().copied() {
         let now = cfg.bar.zone(i);
-        let places = [(tr("Off"), None), (tr("Left"), Some(Zone::Left)), (tr("Middle"), Some(Zone::Middle)), (tr("Right"), Some(Zone::Right))];
+        let (start, end) = if smooth_core::i18n::is_rtl() { (tr("Right"), tr("Left")) } else { (tr("Left"), tr("Right")) };
+        let places = [(tr("Off"), None), (start, Some(Zone::Left)), (tr("Middle"), Some(Zone::Middle)), (end, Some(Zone::Right))];
         // The tray is there as soon as something is pinned to it.
         let places = places.iter().filter(|p| p.1.is_some() || !i.fixed() && i != Island::Tray);
         let places: Vec<_> = places
